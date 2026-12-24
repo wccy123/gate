@@ -299,3 +299,47 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+def test_select_publish_strict_filters_and_streak_sort():
+    nodes = [
+        {"host": f"jp{i}.opengw.net", "port": 443, "residential": "residential",
+         "latency_ms": 1000 + i, "streak": 3, "exit": {"ip": f"1.2.3.{i}"}}
+        for i in range(12)
+    ]
+    nodes += [
+        {"host": "slow.opengw.net", "port": 443, "residential": "residential",
+         "latency_ms": 9000, "streak": 9, "exit": {"ip": "9.9.9.9"}},
+        {"host": "new.opengw.net", "port": 443, "residential": "residential",
+         "latency_ms": 100, "streak": 1, "exit": {"ip": "8.8.8.8"}},
+        {"host": "dc.opengw.net", "port": 443, "residential": "datacenter",
+         "latency_ms": 100, "streak": 9, "exit": {"ip": "7.7.7.7"}},
+        {"host": "dupe.opengw.net", "port": 443, "residential": "residential",
+         "latency_ms": 500, "streak": 9, "exit": {"ip": "1.2.3.0"}},
+    ]
+    data = {"countries": {
+        "JP": {"code": "JP", "name": "日本", "count": len(nodes), "nodes": nodes},
+        "RU": {"code": "RU", "name": "俄罗斯", "count": 1, "nodes": [
+            {"host": "ru.opengw.net", "port": 443, "residential": "residential",
+             "latency_ms": 100, "streak": 9, "exit": {"ip": "6.6.6.6"}}]},
+    }}
+    chosen = vpngate.select_publish_nodes(data, make_config())
+    hosts = [n["host"] for _, _, n in chosen]
+    assert len(hosts) == 12
+    assert "slow.opengw.net" not in hosts
+    assert "new.opengw.net" not in hosts
+    assert "dc.opengw.net" not in hosts
+    assert "jp0.opengw.net" not in hosts  # 同出口 IP 只留 streak 更高的一条
+    assert "ru.opengw.net" not in hosts
+
+
+def test_apply_streaks():
+    results = [
+        {"host": "a.opengw.net", "port": 443, "success": True},
+        {"host": "b.opengw.net", "port": 443, "success": True},
+        {"host": "c.opengw.net", "port": 443, "success": False},
+    ]
+    vpngate.apply_streaks(results, {"a.opengw.net:443": 4})
+    assert results[0]["streak"] == 5
+    assert results[1]["streak"] == 1
+    assert "streak" not in results[2]

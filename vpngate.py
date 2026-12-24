@@ -289,6 +289,13 @@ class Config:
     min_success_ratio: float
     max_residential_per_country: int
     max_datacenter_per_country: int
+    # --- 严选发布（2026-12-24 优化）---
+    allowed_countries: tuple[str, ...] = ("JP", "KR", "US")
+    max_latency_ms: int = 5000
+    min_streak: int = 2
+    min_publish_nodes: int = 10
+    residential_only: bool = True
+    prev_data_url: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -323,6 +330,17 @@ class Config:
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
+            allowed_countries=tuple(
+                c.strip().upper()
+                for c in os.environ.get("ALLOWED_COUNTRIES", "JP,KR,US").split(",")
+                if c.strip()
+            ),
+            max_latency_ms=_env_int("MAX_LATENCY_MS", 5000),
+            min_streak=_env_int("MIN_STREAK", 2, minimum=1),
+            min_publish_nodes=_env_int("MIN_PUBLISH_NODES", 10),
+            residential_only=os.environ.get("RESIDENTIAL_ONLY", "1").strip() not in ("0", "false", "False"),
+            prev_data_url=os.environ.get("PREV_DATA_URL", "").strip()
+            or derive_nodes_url().replace("/nodes.txt", "/data.json"),
         )
 
 
@@ -825,39 +843,124 @@ def build_outputs(
     }
 
 
+def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]:
+    """读上一轮发布的 data.json，得到每个节点连续在榜轮数（host:port -> streak）。
+
+    读不到（首轮/网络问题）返回空 dict，本轮全部按 streak=1 处理，
+    发布筛选会自动放宽，不会把订阅清空。
+    """
+    url = (cfg.prev_data_url or "").strip()
+    if not url or "<" in url:
+        return {}
+    try:
+        resp = session.get(url, timeout=15)
+        resp.raise_for_status()
+        prev = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        log("HISTORY", f"上一轮 data.json 读取失败（{type(exc).__name__}），本轮按首轮处理")
+        return {}
+    streaks: dict[str, int] = {}
+    for group in (prev.get("countries") or {}).values():
+        for node in group.get("nodes") or []:
+            host, port = node.get("host"), node.get("port")
+            if host and port:
+                try:
+                    streaks[f"{host}:{port}"] = max(1, int(node.get("streak") or 1))
+                except (TypeError, ValueError):
+                    streaks[f"{host}:{port}"] = 1
+    log("HISTORY", f"上一轮在榜节点 {len(streaks)} 个")
+    return streaks
+
+
+def apply_streaks(results: list[dict[str, Any]], prev_streaks: dict[str, int]) -> None:
+    for r in results:
+        if r.get("success"):
+            r["streak"] = prev_streaks.get(f"{r.get('host')}:{r.get('port')}", 0) + 1
+
+
+def _node_sort_key(n: dict[str, Any]) -> tuple:
+    return (n.get("residential") != "residential", -(n.get("streak") or 1),
+            n.get("latency_ms") is None, n.get("latency_ms") or 0)
+
+
+def select_publish_nodes(
+    data: dict[str, Any], cfg: Config
+) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """严选发布：国家白名单 + 住宅 + 延迟门槛 + 连续在榜 + 出口 IP 去重。
+
+    合格数不足 min_publish_nodes 时逐级放宽（先放宽在榜轮数，再放宽延迟，
+    再放宽国家，最后允许机房），保证订阅不被筛空。
+    """
+    country_order = {code: i for i, code in enumerate(cfg.allowed_countries)}
+
+    def pick(min_streak: int, max_latency: int, allowed: tuple[str, ...], res_only: bool):
+        chosen: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        seen_exit: set[str] = set()
+        seen_link: set[str] = set()
+        groups = sorted(
+            data["countries"].items(),
+            key=lambda kv: (country_order.get(kv[0], 99), -int(kv[1].get("count") or 0), kv[0]),
+        )
+        for code, group in groups:
+            if allowed and code not in allowed:
+                continue
+            caps = {"residential": cfg.max_residential_per_country,
+                    "datacenter": cfg.max_datacenter_per_country,
+                    "unknown": cfg.max_datacenter_per_country}
+            taken = {"residential": 0, "datacenter": 0, "unknown": 0}
+            for node in sorted(group["nodes"], key=_node_sort_key):
+                kind = node.get("residential") if node.get("residential") in caps else "unknown"
+                if res_only and kind != "residential":
+                    continue
+                if (node.get("streak") or 1) < min_streak:
+                    continue
+                latency = node.get("latency_ms")
+                if max_latency > 0 and (latency is None or latency > max_latency):
+                    continue
+                if taken[kind] >= caps[kind]:
+                    continue
+                link = f"{node['host']}:{node['port']}"
+                exit_ip = ((node.get("exit") or {}).get("ip") or "").strip()
+                if link in seen_link or (exit_ip and exit_ip in seen_exit):
+                    continue
+                seen_link.add(link)
+                if exit_ip:
+                    seen_exit.add(exit_ip)
+                taken[kind] += 1
+                chosen.append((code, group, node))
+        return chosen
+
+    tiers = [
+        (cfg.min_streak, cfg.max_latency_ms, cfg.allowed_countries, cfg.residential_only),
+        (1, cfg.max_latency_ms, cfg.allowed_countries, cfg.residential_only),
+        (1, 0, cfg.allowed_countries, cfg.residential_only),
+        (1, 0, (), cfg.residential_only),
+        (1, 0, (), False),
+    ]
+    result: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for tier in tiers:
+        result = pick(*tier)
+        if len(result) >= cfg.min_publish_nodes:
+            break
+    return result
+
+
+
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
     lines: list[str] = []
-    seen_links: set[str] = set()
-    index = 0
-    ordered = sorted(
-        data["countries"].items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
-    )
-    for code, group in ordered:
+    counters: dict[tuple[str, str], int] = {}
+    for index, (code, group, node) in enumerate(select_publish_nodes(data, cfg)):
         name = COUNTRY_ZH.get(code) or group.get("name") or code
-        nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
-        )
-        residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
-        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
-        for node in chosen:
-            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-            if link in seen_links:
-                continue
-            seen_links.add(link)
-            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
-            counters[kind_key] += 1
-            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
-            entry = edge_hosts[index % len(edge_hosts)]
-            index += 1
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[kind_key]:02d}')}${link}")
+        kind_key = node.get("residential") if node.get("residential") in ("residential", "datacenter") else "unknown"
+        counters[(code, kind_key)] = counters.get((code, kind_key), 0) + 1
+        kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+        entry = edge_hosts[index % len(edge_hosts)]
+        link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+        remark = sanitize_remark(f"{name}-{kind}-{counters[(code, kind_key)]:02d}")
+        lines.append(f"{entry}#{remark}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
-
 
 def atomic_write_text(path: str, text: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
@@ -978,6 +1081,7 @@ def main() -> None:
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
 
+    apply_streaks(results, fetch_prev_streaks(cfg, session))
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
         results=results,

@@ -1,13 +1,12 @@
 name: VPN Gate Node Check
 
-# 模板仓库默认不配置定时任务：需要自动更新时，把下面的注释替换成你自己的 cron。
-# 注意：GitHub 调度最小间隔约 5 分钟，但通常会延迟几分钟；仓库连续 60 天无提交会让定时任务自动停用。
-#
-# on:
-#   schedule:
-#     - cron: '*/30 * * * *'
+# 每 2 小时自动更新一轮（避开整点拥堵，错峰 17 分）。
+# 注意：GitHub 调度通常会延迟几分钟；仓库连续 60 天无提交会让定时任务自动停用，
+# 本仓库的产物由 Pages 发布、不产生提交，长期无人提交时需手动跑一次或推一个空提交续命。
 
 on:
+  schedule:
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -41,10 +40,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: pip
@@ -69,6 +68,11 @@ jobs:
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'
+          ALLOWED_COUNTRIES: 'JP,KR,US'
+          MAX_LATENCY_MS: '5000'
+          MIN_STREAK: '2'
+          MIN_PUBLISH_NODES: '10'
+          RESIDENTIAL_ONLY: '1'
         run: python vpngate.py
 
       - name: Ensure GitHub Pages is enabled
