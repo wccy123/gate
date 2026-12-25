@@ -853,7 +853,8 @@ def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]
     if not url or "<" in url:
         return {}
     try:
-        resp = session.get(url, timeout=15)
+        sep = "&" if "?" in url else "?"
+        resp = session.get(f"{url}{sep}t={int(time.time())}", timeout=15)
         resp.raise_for_status()
         prev = resp.json()
     except Exception as exc:  # noqa: BLE001
@@ -863,19 +864,26 @@ def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]
     for group in (prev.get("countries") or {}).values():
         for node in group.get("nodes") or []:
             host, port = node.get("host"), node.get("port")
+            try:
+                value = max(1, int(node.get("streak") or 1))
+            except (TypeError, ValueError):
+                value = 1
+            exit_ip = ((node.get("exit") or {}).get("ip") or "").strip()
+            if exit_ip:
+                streaks[f"ip:{exit_ip}"] = max(value, streaks.get(f"ip:{exit_ip}", 0))
             if host and port:
-                try:
-                    streaks[f"{host}:{port}"] = max(1, int(node.get("streak") or 1))
-                except (TypeError, ValueError):
-                    streaks[f"{host}:{port}"] = 1
-    log("HISTORY", f"上一轮在榜节点 {len(streaks)} 个")
+                streaks[f"{host}:{port}"] = max(value, streaks.get(f"{host}:{port}", 0))
+    log("HISTORY", f"上一轮 data.json 生成于 {prev.get('generated_at')}, 在榜键 {len(streaks)} 个")
     return streaks
 
 
 def apply_streaks(results: list[dict[str, Any]], prev_streaks: dict[str, int]) -> None:
     for r in results:
         if r.get("success"):
-            r["streak"] = prev_streaks.get(f"{r.get('host')}:{r.get('port')}", 0) + 1
+            exit_ip = ((r.get("exit") or {}).get("ip") or "").strip()
+            prev = prev_streaks.get(f"ip:{exit_ip}", 0) if exit_ip else 0
+            prev = max(prev, prev_streaks.get(f"{r.get('host')}:{r.get('port')}", 0))
+            r["streak"] = prev + 1
 
 
 def _node_sort_key(n: dict[str, Any]) -> tuple:
