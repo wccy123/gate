@@ -831,6 +831,7 @@ def build_outputs(
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
         "unknown_est": sum(1 for n in available if n.get("residential") == "unknown"),
+        "history": dict(HISTORY_DIAG),
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -841,6 +842,9 @@ def build_outputs(
         "stats": stats,
         "countries": countries,
     }
+
+
+HISTORY_DIAG: dict[str, Any] = {"prev_generated_at": None, "prev_keys": 0, "matched": 0, "error": None}
 
 
 def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]:
@@ -858,6 +862,7 @@ def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]
         resp.raise_for_status()
         prev = resp.json()
     except Exception as exc:  # noqa: BLE001
+        HISTORY_DIAG["error"] = f"{type(exc).__name__}: {exc}"[:200]
         log("HISTORY", f"上一轮 data.json 读取失败（{type(exc).__name__}），本轮按首轮处理")
         return {}
     streaks: dict[str, int] = {}
@@ -873,6 +878,8 @@ def fetch_prev_streaks(cfg: Config, session: requests.Session) -> dict[str, int]
                 streaks[f"ip:{exit_ip}"] = max(value, streaks.get(f"ip:{exit_ip}", 0))
             if host and port:
                 streaks[f"{host}:{port}"] = max(value, streaks.get(f"{host}:{port}", 0))
+    HISTORY_DIAG["prev_generated_at"] = prev.get("generated_at")
+    HISTORY_DIAG["prev_keys"] = len(streaks)
     log("HISTORY", f"上一轮 data.json 生成于 {prev.get('generated_at')}, 在榜键 {len(streaks)} 个")
     return streaks
 
@@ -884,6 +891,8 @@ def apply_streaks(results: list[dict[str, Any]], prev_streaks: dict[str, int]) -
             prev = prev_streaks.get(f"ip:{exit_ip}", 0) if exit_ip else 0
             prev = max(prev, prev_streaks.get(f"{r.get('host')}:{r.get('port')}", 0))
             r["streak"] = prev + 1
+            if prev:
+                HISTORY_DIAG["matched"] += 1
 
 
 def _node_sort_key(n: dict[str, Any]) -> tuple:
